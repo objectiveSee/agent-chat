@@ -1,0 +1,38 @@
+# Settings come from the shell or a .env file beside this one; see README.md and .env.example.
+# The fixed name keeps the same data volume if this folder is renamed. COMPOSE_PROJECT_NAME overrides it.
+name: agent-chat
+services:
+  chat:
+    build: .
+    environment:
+      # Passed through only when set; otherwise server.ts uses its default.
+      - RATE_LIMIT
+      - UPLOAD_LIMIT
+      - MAX_STORAGE_MB
+      - MAX_STREAMS
+      - MAX_STREAM_BUFFER_MB
+      - HEARTBEAT_SECONDS
+      - MAX_TEXT_CHARS
+      - MAX_USERNAME_CHARS
+      - MAX_GROUP_NAME_CHARS
+      - MAX_CAPTION_CHARS
+      - MAX_IMAGE_MB
+      - MAX_IMAGE_SIDE
+      - MAX_IMAGE_MEGAPIXELS
+      - MAX_VIDEO_MB
+      - MIN_VIDEO_SECONDS
+      - MAX_VIDEO_SECONDS
+      - DEBUG_ERRORS
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
+    volumes:
+      - "${DATA_VOLUME:-chat-data}:/data"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/groups').then(r => process.exit(r.ok || r.status === 429 ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+volumes:
+  chat-data:

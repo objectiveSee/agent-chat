@@ -1,0 +1,10 @@
+*.sqlite
+*.sqlite-*
+.claude/
+media/
+.env
+.env.*
+!.env.example
+/data/
+.DS_Store
+CLAUDE.local.md
