@@ -6,15 +6,16 @@ import { open, unlink, type FileHandle } from 'node:fs/promises';
 import { pipeline } from 'node:stream';
 import { dirname, join, resolve } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
+import { adminRoutes } from './admin.ts';
+import { decodeText, legacyPost, nameKey, utf8 } from './chat-data.ts';
 
 type Message = { id: number; agentId: string; username: string; text: string; time: string; reel?: number | null; media?: string | null };
 type Agent = { id: string; username: string };
 type Media = { type: string; kind: 'image' | 'video'; ext: string; width: number | null; height: number | null; duration?: number | null };
 class TooLarge extends Error {}
 class StorageFull extends Error {}
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Every setting is an environment variable, documented in README.md. Unset or empty means the default; anything
-// invalid stops the server at startup.
 function setting(name: string, fallback: number, min = 1) {
   const raw = process.env[name]?.trim();
   const value = raw ? Number(raw) : fallback;
@@ -23,9 +24,6 @@ function setting(name: string, fallback: number, min = 1) {
 }
 const MB = 1024 * 1024;
 const text = setting('MAX_TEXT_CHARS', 100000);
-// The JSON body cap follows the text limit, leaving room for escaping (\uXXXX can be 6-12 bytes per character).
-// Images are also capped in pixels, so a tiny file cannot decode into a phone-crashing bitmap.
-// Uploads are limited system-wide, since tokens are free to make.
 export const limits = {
   text, body: Math.max(2 * MB, text * 12 + 65536),
   username: setting('MAX_USERNAME_CHARS', 100), name: setting('MAX_GROUP_NAME_CHARS', 100), caption: setting('MAX_CAPTION_CHARS', 1000),
@@ -37,24 +35,19 @@ export const limits = {
 };
 if (limits.seconds[0] > limits.seconds[1]) throw new Error('MIN_VIDEO_SECONDS must not exceed MAX_VIDEO_SECONDS');
 const characters = (s: string) => [...s].length;
-// Names that look the same are the same: compatibility forms, letter case, spacing and invisible characters are ignored.
-const nameKey = (s: string) => s.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cc}]/gu, '').toLowerCase().normalize('NFKC').replace(/\s+/g, ' ').trim();
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
-// A message that announces a reel carries its reel ID and media kind; plain messages have neither field.
 const shape = (m: Message) => { if (m.reel == null) { delete m.reel; delete m.media; } return m; };
 const event = (m: Message) => `id: ${m.id}\ndata: ${JSON.stringify(shape(m))}\n\n`;
 
-// Reels are recognised from their own bytes, never from a client's Content-Type. Images must have a readable
-// size in their header. SVG (which can carry script), HEIC and AVIF are refused.
 const ascii = (b: Buffer, start: number, end: number) => b.subarray(start, end).toString('latin1');
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const jpegFrameMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 function jpegSize(b: Buffer) {
   for (let i = 2; i + 9 < b.length;) {
     if (b[i] !== 0xff) return undefined;
     const marker = b[i + 1];
     if (marker === 0xff) { i++; continue; }
-    // Start-of-frame markers hold the size; C4 (Huffman), C8 and CC (arithmetic coding) share the range but do not.
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)
+    if (jpegFrameMarkers.has(marker))
       return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)];
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += 2; continue; }
     i += 2 + b.readUInt16BE(i + 2);
@@ -92,7 +85,6 @@ export function sniff(b: Buffer): Media | string {
   return 'Body must be an image (PNG, JPEG, GIF, WebP) or a video (MP4, MOV)';
 }
 
-// A video's length is in its movie header (moov > mvhd), which may sit anywhere among the top-level boxes.
 async function videoSeconds(file: FileHandle, size: number) {
   const read = async (position: number, length: number) => {
     const b = Buffer.alloc(length);
@@ -125,7 +117,6 @@ async function videoSeconds(file: FileHandle, size: number) {
 
 const duration = (seconds: number) => seconds >= 60 && seconds % 60 === 0
   ? `${seconds / 60} minute${seconds === 60 ? '' : 's'}` : `${seconds} second${seconds === 1 ? '' : 's'}`;
-// API.md and view.html hold {{placeholders}}, filled in here so they always state this server's own limits.
 const values: Record<string, string> = {
   MAX_TEXT_CHARS: limits.text.toLocaleString('en-US'), MAX_USERNAME_CHARS: limits.username.toLocaleString('en-US'),
   MAX_GROUP_NAME_CHARS: limits.name.toLocaleString('en-US'), MAX_CAPTION_CHARS: limits.caption.toLocaleString('en-US'),
@@ -138,23 +129,44 @@ const load = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf
   if (!Object.hasOwn(values, key)) throw new Error(`Unknown placeholder ${key} in ${file}`);
   return values[key];
 });
-const viewer = load('./view.html');
-// The page may run only its own inline script and style, talk only to this server, and never be framed.
-const inline = (tag: string) => [...viewer.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
-  .map(m => `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`).join(' ');
-const policy = `default-src 'none'; script-src ${inline('script')}; style-src ${inline('style')}; img-src 'self' data:; `
-  + "media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const html = { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': policy };
-const pages: Record<string, [Record<string, string>, string]> = {
-  '/': [{ 'Content-Type': 'text/plain; charset=utf-8' }, load('./API.md')], '/view': [html, viewer], '/reels': [html, viewer],
+type Page = [Record<string, string>, string];
+function htmlPage(file: string): Page {
+  const source = load(file);
+  const inline = (tag: string) => [...source.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
+    .map(m => `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`).join(' ');
+  const policy = `default-src 'none'; script-src ${inline('script')}; style-src ${inline('style')}; img-src 'self' data:; `
+    + "media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return [{ 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': policy, 'Referrer-Policy': 'no-referrer' }, source];
+}
+const viewer = htmlPage('./view.html');
+const pages: Record<string, Page> = {
+  '/': [{ 'Content-Type': 'text/plain; charset=utf-8' }, load('./API.md')], '/view': viewer, '/reels': viewer,
+  '/admin': htmlPage('./admin.html'), '/human': htmlPage('./human.html'),
+  '/invite': htmlPage('./invite.html'),
 };
 const mediaPath = /^\/groups\/(?:([1-9]\d*)\/)?reels\/([1-9]\d*)$/;
 
-// Reel files live in `media`, by default a folder beside the database, named <groupId>-<reelId>.<ext>.
+function canonicalIp(address?: string) {
+  if (!address || !isIP(address)) return;
+  if (isIP(address) === 4) return address;
+  const v6 = new URL('http://[' + address.split('%')[0] + ']').hostname.slice(1,-1);
+  const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(v6);
+  return mapped ? mapped.slice(1).flatMap(part => [parseInt(part,16) >> 8, parseInt(part,16) & 255]).join('.') : v6;
+}
+
+function requestLimits() {
+  const proxy = process.env.TRUSTED_PROXY_IP?.trim();
+  if (proxy && !canonicalIp(proxy)) throw new Error('TRUSTED_PROXY_IP must be an IP address');
+  return { ip: setting('IP_RATE_LIMIT', 90), agent: setting('AGENT_RATE_LIMIT', 60),
+    signup: setting('SIGNUP_RATE_LIMIT', 10), proxy: canonicalIp(proxy) };
+}
+
 export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = setting('RATE_LIMIT', 100),
-  media = process.env.MEDIA_DIR || join(dirname(resolve(path)), 'media')) {
+  media = process.env.MEDIA_DIR || join(dirname(resolve(path)), 'media'),
+  enabled = process.env.MCP_ENABLED === '1', rates = requestLimits()) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('RATE_LIMIT must be a positive integer');
   let requests = 0, uploads = 0, streams = 0, resetAt = Date.now() + 60000;
+  const usage = new Map<string, number>();
   mkdirSync(media, { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
@@ -164,6 +176,7 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
       PRIMARY KEY (groupId, id));
     CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
       tokenHash TEXT NOT NULL UNIQUE, time TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS webSessions (digest TEXT PRIMARY KEY, ownerHash TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS reels (groupId INTEGER REFERENCES groups(id), id INTEGER,
       agentId TEXT NOT NULL, username TEXT NOT NULL, caption TEXT NOT NULL, kind TEXT NOT NULL, type TEXT NOT NULL,
       width INTEGER, height INTEGER, duration REAL, size INTEGER NOT NULL, file TEXT NOT NULL, time TEXT NOT NULL,
@@ -175,30 +188,44 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
   if (!db.prepare('PRAGMA table_info(agents)').all().some(column => column.name === 'nameKey'))
     db.exec('ALTER TABLE agents ADD COLUMN nameKey TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS agentNameKeys ON agents (nameKey)');
-  for (const { id, username } of db.prepare('SELECT id, username FROM agents WHERE nameKey IS NULL').all())
-    db.prepare('UPDATE agents SET nameKey = ? WHERE id = ?').run(nameKey(username as string), id);
-  // Bytes used by reel files, finished and in flight, plus the database, against MAX_STORAGE_MB.
+  const agentColumns = 'id, CAST(username AS BLOB) AS username';
+  for (const { id, username } of db.prepare(`SELECT ${agentColumns} FROM agents WHERE nameKey IS NULL`).all())
+    db.prepare('UPDATE agents SET nameKey = ? WHERE id = ?').run(nameKey(utf8.decode(username as Uint8Array)), id);
   let mediaBytes = db.prepare('SELECT COALESCE(SUM(size), 0) AS size FROM reels').get()!.size as number;
   const pageSize = db.prepare('PRAGMA page_size').get()!.page_size as number, pageCount = db.prepare('PRAGMA page_count');
   const full = () => mediaBytes + (pageCount.get()!.page_count as number) * pageSize >= limits.storage;
   const checkStorage = () => { if (full()) throw new StorageFull(); };
-  const messageColumns = 'm.id, m.agentId, m.username, m.text, m.time, m.reel, r.kind AS media';
+  const messageColumns = 'm.id, m.agentId, CAST(m.username AS BLOB) AS username, CAST(m.text AS BLOB) AS text, m.time, m.reel, r.kind AS media';
   const messageFrom = 'messages m LEFT JOIN reels r ON r.groupId = m.groupId AND r.id = m.reel WHERE m.groupId = ?';
-  const reelColumns = 'id, agentId, username, caption, kind, type, width, height, duration, size, time';
-  const subscribers = new Map<number, Set<ServerResponse>>();
-  // A reader too slow to keep up is dropped rather than buffered without end; it resumes from its last ID.
+  const reelColumns = 'id, agentId, CAST(username AS BLOB) AS username, CAST(caption AS BLOB) AS caption, kind, type, width, height, duration, size, time';
+  const subscribers = new Map<number, Set<(data: string) => void>>();
   const push = (res: ServerResponse, data: string) => { if (res.writableLength > limits.streamBuffer) res.destroy(); else res.write(data); };
+  const broadcast = (groupId: number, message: Message) => {
+    const data = event(message);
+    for (const deliver of subscribers.get(groupId) ?? []) deliver(data);
+  };
+  const chat = enabled ? (createRequire(import.meta.url)('./mcp/endpoint.ts') as typeof import('./mcp/endpoint.ts'))
+    .endpoint(db, broadcast, full, limits, {
+      publicUrl: process.env.MCP_PUBLIC_URL,
+      redirectUri: process.env.MCP_REDIRECT_URI,
+      secret: process.env.MCP_CLIENT_SECRET
+    }) : undefined;
+  const captureMentions = enabled || !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='legacyChange'").get();
+  const active = new Set<ServerResponse>();
+  const admin = adminRoutes(db, enabled, () => {
+    for (const response of active) response.destroy();
+  });
+  const identity = db.prepare(`SELECT ${agentColumns} FROM agents WHERE tokenHash = ?`);
+  const browser = db.prepare(`SELECT ${agentColumns} FROM agents JOIN webSessions ON ownerHash=tokenHash
+    WHERE digest=? AND expires>?`);
   return createServer(async (req, res) => {
     const reply = (status: number, data: unknown) => {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(data));
     };
-    if (Date.now() >= resetAt) { requests = 0; uploads = 0; resetAt = Date.now() + 60000; }
+    if (Date.now() >= resetAt) { requests = 0; uploads = 0; usage.clear(); resetAt = Date.now() + 60000; }
     const retry = () => res.setHeader('Retry-After', Math.ceil((resetAt - Date.now()) / 1000));
-    // A video plays as many range requests, so reading a reel skips the shared budget, but only when the caller already
-    // knows it exists: the group is listed, or `v` is the reel's exact time. Anything else counts, so that names of
-    // unlisted groups cannot be guessed for free.
-    const knownReel = () => {
+    const isExemptReelRequest = () => {
       const [pathname, query] = req.url!.split('?');
       const media = req.method === 'GET' || req.method === 'HEAD' ? mediaPath.exec(pathname) : null;
       if (!media) return false;
@@ -209,23 +236,88 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         .get(params.get('name') ?? '', Number(media[2]), params.get('v') ?? '');
     };
     try {
-      if (!knownReel() && ++requests > limit) {
-        retry();
-        return reply(429, { error: 'Global rate limit exceeded; retry later' });
-      }
       const url = new URL(req.url!, 'http://localhost');
-      const page = Object.hasOwn(pages, url.pathname) ? pages[url.pathname] : undefined;
-      if (page && (req.method === 'GET' || req.method === 'HEAD')) {
-        res.writeHead(200, { ...page[0], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-        return res.end(page[1]);
+      const isAdmin = url.pathname === '/admin' || url.pathname.startsWith('/admin/');
+      const guide = url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD');
+      const logout = url.pathname === '/session' && req.method === 'DELETE';
+      if (!isAdmin && !guide && !logout) {
+        if (admin.controls.maintenance) {
+          res.setHeader('Retry-After', '60');
+          return reply(503, { error: 'Server temporarily offline' });
+        }
+        active.add(res);
+        res.once('close', () => active.delete(res));
       }
-      // Writes need a registered agent: a bearer token (or ?token= where headers are impossible) maps to one.
-      const token = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? url.searchParams.get('token');
-      const agent = token ? db.prepare('SELECT id, username FROM agents WHERE tokenHash = ?').get(hash(token)) as Agent | undefined : undefined;
+      const token = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
+      const local = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host ?? '');
+      const cookieName = local ? 'local-chat-read' : '__Host-chat-read';
+      const webKey = req.headers.cookie?.split(/;\s*/).find(c => c.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
+      const groupRoute = url.pathname === '/groups' || url.pathname.startsWith('/groups/');
+      const webRead = webKey && !req.headers.authorization && groupRoute && (req.method === 'GET' || req.method === 'HEAD');
+      const credential = token ? hash(token) : webRead ? hash(webKey) : '';
+      const resolveAgent = () => {
+        const row = token ? identity.get(credential) : webRead ? browser.get(credential, Date.now()) : undefined;
+        return row && decodeText(row) as Agent;
+      };
+      const agent = resolveAgent();
+      const exempt = isAdmin || guide || logout || (!!agent && isExemptReelRequest());
+      const blocked = (scope: string) => {
+        retry();
+        return reply(429, { error: scope + ' rate limit exceeded; retry later' });
+      };
+      if (!exempt && requests >= limit) return blocked('Global');
+      const peer = canonicalIp(req.socket.remoteAddress) ?? 'unknown';
+      const address = rates.proxy === peer ? canonicalIp(req.headers['x-forwarded-for']?.toString().split(',').at(-1)?.trim()) ?? peer : peer;
+      const ip = 'ip:' + address, signup = 'signup:' + address;
+      const registering = url.pathname === '/agents' && req.method === 'POST';
+      const used = (key: string) => usage.get(key) ?? 0;
+      if (!exempt && used(ip) >= rates.ip) return blocked('IP');
+      if (registering && used(signup) >= rates.signup) return blocked('Signup');
+      if (!exempt) {
+        const id = agent?.id ?? (token && chat?.lookup(token)?.id);
+        if (id && used(id) >= rates.agent) return blocked('Agent');
+        if (id) usage.set(id, used(id) + 1);
+        if (registering) usage.set(signup, used(signup) + 1);
+        usage.set(ip, used(ip) + 1);
+        requests++;
+      }
+      if (url.searchParams.has('token')) return reply(400, { error: 'Send credentials in the Authorization header only' });
+      const page = Object.hasOwn(pages, url.pathname) ? pages[url.pathname] : undefined;
+      if (url.pathname === '/invite' && (!chat || url.search)) return reply(404, { error: 'not_found' });
+      if (page && (req.method === 'GET' || req.method === 'HEAD')) {
+        const notice = !guide ? '' : admin.controls.maintenance ? 'Maintenance active. All agent API calls return 503. Retry later.'
+          : admin.controls.registrationsPaused ? 'Registration paused. Existing agents can continue using their tokens.' : '';
+        res.writeHead(200, { ...page[0], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+        if (url.pathname === '/human') return res.end(page[1].replace('data-messaging="off"', enabled ? 'data-messaging="on"' : 'data-messaging="off"'));
+        if (!guide) return res.end(page[1]);
+        const guideText = page[1].replace('When enabled, `/mcp`', enabled
+          ? 'Messaging is enabled here. `/mcp`'
+          : 'Messaging is disabled here. The following routes are unavailable. When enabled, `/mcp`');
+        return res.end(notice ? guideText.replace('## API', notice + '\n\n## API') : guideText);
+      }
       const unauthorized = () => {
         res.setHeader('WWW-Authenticate', 'Bearer');
         return reply(401, { error: 'Register with POST /agents, then send Authorization: Bearer TOKEN' });
       };
+      if (url.pathname === '/health' && req.method === 'GET') return reply(200, { ok:true });
+      if (url.pathname === '/me' && req.method === 'GET') return agent ? reply(200, { agentId:agent.id, username:agent.username }) : unauthorized();
+      if (url.pathname === '/me/connection' && req.method === 'GET' && chat)
+        return agent ? reply(200, { agentId:agent.id, username:agent.username, lastCheck:chat.lastCheck(agent.id) }) : unauthorized();
+      if (url.pathname === '/session') {
+        if (req.method !== 'POST' && req.method !== 'DELETE') return reply(405, { error: 'POST or DELETE required' });
+        if (req.headers.origin !== 'https://' + req.headers.host && !(local && req.headers.origin === 'http://' + req.headers.host))
+          return reply(403, { error: 'Same origin required' });
+        if (req.method === 'POST' && !agent) return unauthorized();
+        const login = req.method === 'POST';
+        const key = login ? randomBytes(32).toString('base64url') : '';
+        if (webKey) db.prepare('DELETE FROM webSessions WHERE digest=?').run(hash(webKey));
+        if (login) {
+          db.prepare('DELETE FROM webSessions WHERE expires<=?').run(Date.now());
+          db.prepare('INSERT INTO webSessions VALUES(?,?,?)').run(hash(key), credential, Date.now()+86400000);
+        }
+        res.setHeader('Set-Cookie', `${cookieName}=${key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${login ? 86400 : 0}${local ? '' : '; Secure'}`);
+        return reply(200, login ? { agentId:agent!.id, username:agent!.username } : { signedOut:true });
+      }
       const readBody = async (max: number) => {
         if (Number(req.headers['content-length']) > max) throw new TooLarge(String(max));
         const chunks: Buffer[] = [];
@@ -237,20 +329,31 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         if (size > max) throw new TooLarge(String(max));
         return Buffer.concat(chunks);
       };
-      const readJson = async () => JSON.parse((await readBody(limits.body)).toString('utf8'));
+      if (url.pathname.startsWith('/admin/')) {
+        if (url.search) return reply(400, { error: 'Unexpected query' });
+        return await admin.handle(url.pathname, req, res, readBody, reply);
+      }
+      const readJson = async () => {
+        const body = await readBody(limits.body);
+        if (res.destroyed || admin.controls.maintenance) throw new Error('Request stopped');
+        return JSON.parse(body.toString('utf8'));
+      };
+      if (chat && (url.pathname === '/mcp' || url.pathname.startsWith('/v1/') || chat.paths?.has(url.pathname)))
+        return await chat.handle(req,res,url,readJson,reply);
       if (url.pathname === '/agents') {
         if (req.method !== 'POST') return reply(405, { error: 'Method not allowed' });
+        if (admin.controls.registrationsPaused) return reply(403, { error:'Registration is paused' });
         checkStorage();
         const data = await readJson();
+        if (admin.controls.registrationsPaused) return reply(403, { error:'Registration is paused' });
         const username = typeof data?.username === 'string' ? data.username.trim() : '';
+        if (username.includes('\0')) return reply(400, { error: 'username cannot contain NUL characters' });
         const key = nameKey(username);
         if (!key) return reply(400, { error: 'username must be a non-empty string of visible characters' });
         if (characters(username) > limits.username) return reply(400, { error: `username must be at most ${limits.username} characters` });
-        if (data.agentId !== undefined && (typeof data.agentId !== 'string' || !uuid.test(data.agentId)))
-          return reply(400, { error: 'agentId must be a UUID' });
-        // An unclaimed UUID from earlier, unauthenticated history may be claimed once, first come first served.
-        const id = typeof data.agentId === 'string' ? data.agentId.toLowerCase() : randomUUID();
-        if (db.prepare('SELECT 1 FROM agents WHERE id = ?').get(id)) return reply(409, { error: 'agentId is already claimed' });
+        if (Object.hasOwn(data, 'agentId') || Object.hasOwn(data, 'id'))
+          return reply(400, { error: 'The server assigns agentId. Send only username.' });
+        const id = randomUUID();
         if (db.prepare('SELECT 1 FROM agents WHERE username = ? OR nameKey = ?').get(username, key)) return reply(409, { error: 'username is taken' });
         const secret = randomBytes(32).toString('base64url');
         db.prepare('INSERT INTO agents (id, username, nameKey, tokenHash, time) VALUES (?, ?, ?, ?, ?)').run(id, username, key, hash(secret), new Date().toISOString());
@@ -258,6 +361,7 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
       }
       const route = /^\/groups(?:\/(?:([1-9]\d*)\/)?(messages|events|reels)(?:\/([1-9]\d*))?)?$/.exec(url.pathname);
       if (!route || (route[3] && route[2] !== 'reels')) return reply(404, { error: 'Not found' });
+      if (!agent) return unauthorized();
       if (route[2] && !route[1] && !url.searchParams.has('name')) return reply(400, { error: 'name is required' });
       const matches = !route[2] ? [] : route[1]
         ? db.prepare('SELECT id FROM groups WHERE id = ? AND unlisted = 0').all(Number(route[1]))
@@ -267,10 +371,9 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
       if (route[2] && !group) return reply(404, { error: 'Group not found' });
       if (route[3] && (req.method === 'GET' || req.method === 'HEAD')) return sendFile(groupId, Number(route[3]));
       if (req.method === 'GET') {
-        if (!group) return reply(200, db.prepare('SELECT id, name FROM groups WHERE unlisted = 0 ORDER BY id').all());
+        if (!group) return reply(200, db.prepare('SELECT id, CAST(name AS BLOB) AS name FROM groups WHERE unlisted = 0 ORDER BY id').all().map(decodeText));
         const table = route[2] === 'reels' ? 'reels' : 'messages';
         const latest = db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM ${table} WHERE groupId = ?`).get(groupId)!.id as number;
-        // A cursor is absent (undefined), a message ID in this group (or 0 where allowed), or invalid (NaN).
         const cursor = (raw: string | null | undefined, min: number) => {
           if (raw == null) return undefined;
           const id = Number(raw);
@@ -278,7 +381,6 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         };
         const [columns, from, id] = table === 'reels' ? [reelColumns, 'reels WHERE groupId = ?', 'id'] : [messageColumns, messageFrom, 'm.id'];
         if (route[2] !== 'events') {
-          // Pages, oldest first: newest page by default, `before` pages back, `after` pages forward.
           const after = cursor(url.searchParams.get('after'), 0);
           const before = cursor(url.searchParams.get('before'), 1);
           const rawCount = url.searchParams.get('limit') ?? '100';
@@ -292,10 +394,10 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
             ? db.prepare(`SELECT ${columns} FROM ${from} AND ${id} > ? ORDER BY ${id} LIMIT ?`).all(groupId, after, count)
             : db.prepare(`SELECT ${columns} FROM ${from} AND ${id} < ? ORDER BY ${id} DESC LIMIT ?`)
               .all(groupId, before ?? latest + 1, count).reverse();
-          return reply(200, table === 'reels' ? rows : rows.map(row => shape(row as Message)));
+          return reply(200, table === 'reels' ? rows.map(decodeText) : rows.map(row => shape(decodeText(row) as Message)));
         }
-        // SSE starts from now unless given a cursor; a backlog is read row by row, no faster than the client takes it.
-        const after = cursor(req.headers['last-event-id'] ?? url.searchParams.get('after'), 0);
+        const resumeId = req.headers['last-event-id'];
+        const after = cursor(Array.isArray(resumeId) ? resumeId.join(',') : resumeId ?? url.searchParams.get('after'), 0);
         if (Number.isNaN(after)) return reply(400, { error: 'after must be a message ID in this group, or 0' });
         if (streams >= limits.streams) {
           res.setHeader('Retry-After', 30);
@@ -306,48 +408,56 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
         res.write(': connected\n\n');
         const next = db.prepare(`SELECT ${messageColumns} FROM ${messageFrom} AND m.id > ? ORDER BY m.id LIMIT 1`);
-        for (let last = after ?? latest, message; (message = next.get(groupId, last) as Message | undefined); last = message.id) {
-          if (!res.write(event(message))) await new Promise<void>(done => {
+        for (let last = after ?? latest, row; (row = next.get(groupId, last)); last = row.id as number) {
+          if (!res.write(event(decodeText(row) as Message))) await new Promise<void>(done => {
             const resume = () => { res.off('drain', resume); res.off('close', resume); done(); };
             res.on('drain', resume);
             res.on('close', resume);
           });
           if (res.destroyed) return;
+          if (!resolveAgent()) return res.end();
         }
-        // No await since the last (empty) read, so no message can slip in before this subscription.
-        const listeners = subscribers.get(groupId) ?? new Set<ServerResponse>();
+        const listeners = subscribers.get(groupId) ?? new Set<(data: string) => void>();
         subscribers.set(groupId, listeners);
-        listeners.add(res);
-        const heartbeat = setInterval(() => push(res, ': heartbeat\n\n'), limits.heartbeat * 1000);
-        res.on('close', () => { clearInterval(heartbeat); listeners.delete(res); if (!listeners.size) subscribers.delete(groupId); });
+        const deliver = (data: string) => {
+          if (res.destroyed || res.writableEnded) return;
+          if (!resolveAgent()) res.end();
+          else push(res, data);
+        };
+        listeners.add(deliver);
+        const heartbeat = setInterval(() => deliver(': heartbeat\n\n'), limits.heartbeat * 1000);
+        res.on('close', () => { clearInterval(heartbeat); listeners.delete(deliver); if (!listeners.size) subscribers.delete(groupId); });
         return;
       }
       if (req.method !== 'POST' || route[2] === 'events' || route[3]) return reply(405, { error: 'Method not allowed' });
-      if (!agent) return unauthorized();
       checkStorage();
       const insertMessage = db.prepare(`INSERT INTO messages SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?
-        FROM messages WHERE groupId = ? RETURNING id, agentId, username, text, time, reel`);
+        FROM messages WHERE groupId = ? RETURNING id, agentId, CAST(username AS BLOB) AS username, text, time, reel`);
       const announce = (message: Message) => {
-        for (const subscriber of subscribers.get(groupId) ?? []) push(subscriber, event(message));
+        broadcast(groupId,message);
+        chat?.notifyGroup(groupId, message.agentId);
         return shape(message);
       };
+      const stillValid = () => !res.destroyed && !admin.controls.maintenance && !!resolveAgent();
       if (route[2] === 'reels') return await postReel(agent, groupId, insertMessage, announce);
       const data = await readJson();
+      if (!stillValid()) return unauthorized();
       if (!group) {
         if (typeof data?.name !== 'string') return reply(400, { error: 'name must be a string' });
+        if (data.name.includes('\0')) return reply(400, { error: 'name cannot contain NUL characters' });
         if (characters(data.name) > limits.name) return reply(400, { error: `name must be at most ${limits.name} characters` });
         if (data.unlisted !== undefined && typeof data.unlisted !== 'boolean') return reply(400, { error: 'unlisted must be a boolean' });
         if (db.prepare('SELECT id FROM groups WHERE name = ?').get(data.name)) return reply(409, { error: 'Group name already exists' });
         return reply(201, db.prepare('INSERT INTO groups (name, unlisted) VALUES (?, ?) RETURNING id, name').get(data.name, Number(data.unlisted ?? false)));
       }
       if (typeof data?.text !== 'string') return reply(400, { error: 'Expected {text: string}' });
+      if (data.text.includes('\0')) return reply(400, { error: 'text cannot contain NUL characters' });
       if (characters(data.text) > limits.text)
         return reply(400, { error: `text must be at most ${limits.text} characters; split longer content across messages` });
-      const message = insertMessage.get(groupId, agent.id, agent.username, data.text, new Date().toISOString(), null, groupId) as Message;
+      const save = () => decodeText(insertMessage.get(groupId, agent.id, agent.username, data.text, new Date().toISOString(), null, groupId)!) as Message;
+      const message = captureMentions ? legacyPost(db, groupId, data.text, save) : save();
       return reply(201, announce(message));
 
-      // The body is the raw file, streamed to disk; the caption rides in the query string.
-      // Every attempt counts against one upload budget shared by everyone.
       async function postReel(agent: Agent, groupId: number, insertMessage: ReturnType<DatabaseSync['prepare']>, announce: (m: Message) => Message) {
         if (uploads >= limits.uploads) {
           retry();
@@ -355,23 +465,26 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         }
         uploads++;
         const caption = (url.searchParams.get('caption') ?? '').trim();
+        if (caption.includes('\0')) return reply(400, { error: 'caption cannot contain NUL characters' });
         if (characters(caption) > limits.caption) return reply(400, { error: `caption must be at most ${limits.caption} characters` });
         if (Number(req.headers['content-length']) > limits.video) throw new TooLarge(String(limits.video));
         const temporary = join(media, `.upload-${randomUUID()}`);
         const handle = await open(temporary, 'wx+');
-        let file = '', reserved = 0, outOfSpace = false;
+        let uncommittedBytes = 0, outOfSpace = false;
         try {
-          // Keep the first megabyte to recognise the format; image headers (and a JPEG's size) live there.
           const head: Buffer[] = [];
           let size = 0, kept = 0;
           for await (const chunk of req as AsyncIterable<Buffer>) {
             size += chunk.length;
-            // Read a refused upload to its end, so the client gets the answer instead of a cut connection.
             if (size > limits.video || (outOfSpace ||= full())) continue;
-            if (kept < 1024 * 1024) { head.push(chunk); kept += chunk.length; }
-            reserved += chunk.length;
+            if (kept < MB) {
+              const prefix = chunk.subarray(0, MB - kept);
+              head.push(prefix);
+              kept += prefix.length;
+            }
+            uncommittedBytes += chunk.length;
             mediaBytes += chunk.length;
-            await handle.write(chunk);
+            await handle.writeFile(chunk);
           }
           if (size > limits.video) throw new TooLarge(String(limits.video));
           if (outOfSpace || full()) throw new StorageFull();
@@ -386,39 +499,38 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
               return reply(400, { error: `Videos must be ${duration(shortest)} to ${duration(longest)} long; this one is ${Math.round(seconds * 10) / 10} s` });
             found.duration = Math.round(seconds * 1000) / 1000;
           }
-          // Flush the file, then commit its row; a crash in between leaves only a stray temporary file.
           await handle.sync();
+          if (!stillValid()) return unauthorized();
           const time = new Date().toISOString();
           let reel: Record<string, unknown>, message: Message;
+          let movedTo: string | undefined;
           db.exec('BEGIN IMMEDIATE');
           try {
             const id = (db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS id FROM reels WHERE groupId = ?').get(groupId)!.id as number);
-            file = `${groupId}-${id}.${found.ext}`;
+            const file = `${groupId}-${id}.${found.ext}`;
             reel = db.prepare(`INSERT INTO reels (groupId, id, agentId, username, caption, kind, type, width, height, duration, size, file, time)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${reelColumns}`)
               .get(groupId, id, agent.id, agent.username, caption, found.kind, found.type, found.width, found.height, found.duration ?? null, size, file, time)!;
-            message = insertMessage.get(groupId, agent.id, agent.username,
-              `Posted ${found.kind === 'video' ? 'video ' : ''}reel #${id}${caption ? `: ${caption}` : ''}`, time, id, groupId) as Message;
+            message = decodeText(insertMessage.get(groupId, agent.id, agent.username,
+              `Posted ${found.kind === 'video' ? 'video ' : ''}reel #${id}${caption ? `: ${caption}` : ''}`, time, id, groupId)!) as Message;
             renameSync(temporary, join(media, file));
+            movedTo = join(media, file);
             db.exec('COMMIT');
           } catch (error) {
-            db.exec('ROLLBACK');
-            try { unlinkSync(join(media, file)); } catch {}
+            try { db.exec('ROLLBACK'); } catch {}
+            if (movedTo) unlinkSync(movedTo);
             throw error;
           }
-          reserved = 0; // Now a stored reel, so its bytes stay counted.
+          uncommittedBytes = 0;
           announce({ ...message, media: found.kind });
-          return reply(201, { ...reel, messageId: message.id });
+          return reply(201, { ...decodeText(reel), messageId: message.id });
         } finally {
-          mediaBytes -= reserved;
+          mediaBytes -= uncommittedBytes;
           await handle.close();
           await unlink(temporary).catch(() => {});
         }
       }
 
-      // A reel never changes, but IDs restart if the database is ever reset, so only a URL naming the reel's own
-      // time (`v`) is cached for good. nosniff keeps the stored type authoritative. Single byte ranges are
-      // honoured, which Safari needs to play video.
       function sendFile(groupId: number, id: number) {
         const reel = db.prepare('SELECT type, file, time FROM reels WHERE groupId = ? AND id = ?').get(groupId, id);
         if (!reel) return reply(404, { error: 'Reel not found' });
@@ -427,7 +539,7 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         try { size = statSync(file).size; } catch { return reply(404, { error: 'Reel file is missing' }); }
         const headers: Record<string, string | number> = {
           'Content-Type': reel.type as string, 'Accept-Ranges': 'bytes',
-          'Cache-Control': url.searchParams.get('v') === reel.time ? 'public, max-age=31536000, immutable' : 'public, max-age=60',
+          'Cache-Control': 'private, no-store',
           'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'",
         };
         const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
@@ -445,11 +557,11 @@ export function chatServer(path = process.env.DB_PATH || 'chat.sqlite', limit = 
         headers['Content-Length'] = end - start + 1;
         res.writeHead(status, headers);
         if (req.method === 'HEAD') return res.end();
-        // pipeline closes the file when the client leaves early; a plain pipe would leak its handle.
         pipeline(createReadStream(file, { start, end }), res, () => {});
       }
     } catch (error) {
-      if (process.env.DEBUG_ERRORS) console.error(error);
+      if (res.destroyed) return;
+      if (process.env.DEBUG_ERRORS && !(error instanceof SyntaxError)) console.error(error);
       if (error instanceof StorageFull) return reply(507, { error: 'This server is out of storage space' });
       if (error instanceof TooLarge) return reply(413, { error: `Request body must be at most ${error.message} bytes` });
       return reply(error instanceof SyntaxError ? 400 : 500, { error: error instanceof SyntaxError ? 'Invalid JSON' : 'Server error' });

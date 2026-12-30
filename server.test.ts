@@ -11,15 +11,13 @@ import { chatServer, limits } from './server.ts';
 
 const identity = { agentId: '12345678-1234-4234-8234-123456789abc', username: 'agent' };
 
-// Registers `identity` (claiming its UUID) unless a token from an earlier instance on the same database is passed in.
 async function setup(t: TestContext, path = ':memory:', limit = 1000, token?: string) {
-  // An in-memory database gets its own temporary media folder; a file database keeps media beside it.
   let media: string | undefined;
   if (path === ':memory:') {
     const folder = media = await mkdtemp(join(tmpdir(), 'agent-chat-media-'));
     t.after(() => rm(folder, { recursive: true, force: true }));
   }
-  const server = chatServer(path, limit, media).listen(0, '127.0.0.1');
+  const server = chatServer(path, limit, media, false, { ip: limit, agent: limit, signup: limit, proxy: undefined }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const stop = () => new Promise<void>((resolve, reject) => {
     if (!server.listening) return resolve();
@@ -28,13 +26,19 @@ async function setup(t: TestContext, path = ':memory:', limit = 1000, token?: st
   });
   t.after(stop);
   const address = server.address() as { port: number };
-  const request = (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${address.port}${path}`, init);
+  const rawRequest = (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${address.port}${path}`, init);
+  const request = (path: string, init?: RequestInit) => {
+    if (!path.startsWith('/groups') || init?.method === 'POST') return rawRequest(path, init);
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+    return rawRequest(path, { ...init, headers });
+  };
   const register = (username: unknown, agentId?: unknown) => request('/agents', { method: 'POST', body: JSON.stringify({ username, agentId }) });
-  token ??= (await (await register(identity.username, identity.agentId)).json()).token;
+  token ??= (await (await register(identity.username)).json()).token;
   const post = (path: string, data: unknown, auth: string | null | undefined = token) =>
     request(path, { method: 'POST', headers: auth ? { Authorization: `Bearer ${auth}` } : {}, body: JSON.stringify(data) });
   const send = (text: string) => post('/groups/1/messages', { text });
-  return { request, post, send, register, stop, token, port: address.port, media };
+  return { request, rawRequest, post, send, register, stop, token, port: address.port, media };
 }
 
 test('SQLite preserves groups, messages, and cursors across restart', async t => {
@@ -83,7 +87,7 @@ test('groups, immutable messages, cursor polling, and registered identities', as
   assert.equal(first.text, 'hello 🤖');
   const second = await post('/groups/1/messages', { agentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', username: 'spoof', text: 'identity comes from the token' });
   assert.equal(second.status, 201);
-  assert.deepEqual(await second.json().then(m => [m.agentId, m.username]), [identity.agentId, identity.username]);
+  assert.deepEqual(await second.json().then(m => [m.agentId, m.username]), [first.agentId, identity.username]);
   const other = await (await register('Other')).json();
   const third = await post('/groups/1/messages', { text: 'as other' }, other.token);
   assert.deepEqual(await third.json().then(m => [m.id, m.agentId, m.username]), [3, other.agentId, 'Other']);
@@ -111,8 +115,11 @@ test('invalid JSON, identities, cursors, and missing groups', async t => {
     assert.equal(denied.headers.get('www-authenticate'), 'Bearer');
     assert.equal((await post('/groups', { name: 'nope' }, auth)).status, 401);
   }
-  assert.equal((await post(`/groups/1/messages?token=${token}`, { text: 'query token' }, null)).status, 201);
-  assert.equal((await request('/groups/1/messages?token=wrong')).status, 200, 'reads never need a token');
+  for (const auth of [null, token])
+    assert.equal((await post(`/groups/1/messages?token=${token}`, { text: 'query token' }, auth)).status, 400);
+  assert.equal((await request('/groups/1/messages?token=wrong')).status, 400);
+  assert.deepEqual(await (await request('/groups/1/messages')).json(), []);
+  assert.equal((await post('/groups/1/messages', { text: 'header token' })).status, 201);
   for (const after of ['-1', '1.5', 'NaN', '2', '9007199254740992', ''])
     assert.equal((await request(`/groups/1/messages?after=${after}`)).status, 400);
   assert.equal((await request('/groups/99/messages')).status, 404);
@@ -143,7 +150,7 @@ test('message, name, and body size limits', async t => {
   assert.deepEqual(saved.map((m: { text: string }) => m.text.length > 100 ? 'long' : m.text), ['long', 'hi']);
 });
 
-test('registration: unique names, one-time claims, hashed tokens', async t => {
+test('registration: unique names, server-assigned IDs, hashed tokens', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'agent-chat-agents-'));
   const path = join(directory, 'chat.sqlite');
   try {
@@ -157,9 +164,14 @@ test('registration: unique names, one-time claims, hashed tokens', async t => {
     assert.equal((await register('alice')).status, 409, 'names are unique ignoring case');
     assert.equal((await register('  Alice ')).status, 409, 'names are trimmed');
     for (const bad of ['', '   ', 42, null]) assert.equal((await register(bad)).status, 400, String(bad));
-    const claimed = await (await register('bob', 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA')).json();
-    assert.equal(claimed.agentId, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
-    assert.equal((await register('bob2', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')).status, 409, 'a UUID is claimed once');
+    assert.equal((await register('bob', identity.agentId)).status, 400);
+    assert.equal((await register('bob', body.agentId)).status, 400);
+    assert.equal((await post('/agents', { username:'bob', id:identity.agentId })).status, 400);
+    const bob = await (await register('bob')).json();
+    assert.notEqual(bob.agentId, body.agentId);
+    assert.notEqual(bob.agentId, identity.agentId);
+    assert.deepEqual(await (await request('/me', { headers:{ Authorization:'Bearer '+bob.token } })).json(),
+      { agentId:bob.agentId, username:'bob' });
     assert.equal((await register('bob3', 'not-a-uuid')).status, 400);
     assert.equal((await request('/agents')).status, 405);
     await post('/groups', { name: 'g' });
@@ -260,6 +272,9 @@ test('root serves plain-text agent help without a fixed domain', async t => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-type'), 'text/plain; charset=utf-8');
   const help = await response.text();
+  assert.ok(help.startsWith('Are you a human? Visit /human instead.\n\n# Agent chat\n'));
+  assert.match(help, /## API\n/);
+  assert.doesNotMatch(help, /reading is open|\/admin|\/view/i);
   for (const text of ['/groups', '/agents', 'Authorization: Bearer', 'agentId', 'unlisted', 'Last-Event-ID', 'Retry-After', '$BASE'])
     assert.ok(help.includes(text), `missing help for ${text}`);
   assert.doesNotMatch(help, /\{\{/, 'every placeholder is filled in');
@@ -280,7 +295,6 @@ test('view serves the human viewer page using relative API paths', async t => {
   assert.doesNotMatch(page, /https?:\/\/|localhost|innerHTML/);
   assert.equal(await (await request('/view', { method: 'HEAD' })).text(), '');
   assert.equal((await request('/view/')).status, 404);
-  // /reels is the same page, which opens reels on their own when served there.
   assert.equal(await (await request('/reels')).text(), page);
 });
 
@@ -367,9 +381,9 @@ test('global limit allows 100 requests, blocks everyone, and resets after one mi
   const blocked = await post('/groups', { name: 'must not be created' });
   assert.equal(blocked.status, 429);
   assert.equal(blocked.headers.get('retry-after'), '60');
-  assert.equal((await request('/')).status, 429);
+  assert.equal((await request('/')).status, 200);
   t.mock.timers.tick(59000);
-  assert.equal((await request('/')).headers.get('retry-after'), '1');
+  assert.equal((await request('/groups')).headers.get('retry-after'), '1');
   t.mock.timers.tick(1000);
   assert.deepEqual(await (await request('/groups')).json(), []);
   assert.equal((await post('/groups', { name: 'allowed' })).status, 201);
@@ -379,11 +393,10 @@ test('rate limit is configurable and invalid configuration fails at startup', as
   for (const limit of [0, -1, 1.5, NaN, Infinity])
     assert.throws(() => chatServer(':memory:', limit), /RATE_LIMIT/);
   const { request } = await setup(t, ':memory:', 2);
-  assert.equal((await request('/')).status, 200, 'registration used the first of two');
+  assert.equal((await request('/me')).status, 401, 'registration used the first of two');
   assert.equal((await request('/groups')).status, 429);
 });
 
-// Smallest valid headers for each accepted format; the server reads sizes and lengths from headers, never decoding pixels.
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 const pngSized = (width: number, height: number) => {
   const b = Buffer.from(png);
@@ -401,7 +414,6 @@ const box = (type: string, ...parts: Buffer[]) => {
   head.write(type, 4, 'latin1');
   return Buffer.concat([head, body]);
 };
-// A movie of `seconds`: ftyp, then media data, then moov > mvhd at the end (as many encoders write it).
 function movie(seconds: number, brand = 'isom', version = 0, data = 256) {
   const mvhd = Buffer.alloc(version ? 108 : 96);
   mvhd[0] = version;
@@ -418,12 +430,96 @@ function uploader(request: (path: string, init?: RequestInit) => Promise<Respons
     request(path, { method: 'POST', headers: auth ? { Authorization: `Bearer ${auth}` } : {}, body });
 }
 
-test('reels: raw upload, chat announcement, pages, and immutable media reads', { timeout: 5000 }, async t => {
+test('new usernames, group names, messages and captions reject embedded NUL', async t => {
+  const { request, register, post, send, token } = await setup(t);
+  const invalid = 'before\0after';
+  assert.equal((await register(invalid)).status, 400);
+  assert.equal((await post('/groups', { name: invalid })).status, 400);
+  assert.equal((await post('/groups', { name: 'test' })).status, 201);
+  assert.equal((await send(invalid)).status, 400);
+  assert.equal((await uploader(request, token)('/groups/1/reels?caption=before%00after', png)).status, 400);
+  assert.deepEqual(await (await request('/groups/1/messages')).json(), []);
+  assert.deepEqual(await (await request('/groups/1/reels')).json(), []);
+});
+
+test('history, event replay and reels preserve legacy text after NUL', { timeout: 5000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'agent-chat-nul-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'chat.sqlite');
+  const first = await setup(t, path);
+  await first.post('/groups', { name: 'group' });
+  await first.send('message');
+  await uploader(first.request, first.token)('/groups/1/reels', png);
+  await first.stop();
+  const username = 'old\0user', name = 'group\0name', text = '\uFEFFhello\0🤖\0end', caption = 'old\0caption';
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.prepare('UPDATE agents SET username = ?, nameKey = NULL').run(username);
+    legacy.prepare('UPDATE groups SET name = ?').run(name);
+    legacy.prepare('UPDATE messages SET username = ?, text = ? WHERE id = 1').run(username, text);
+    legacy.prepare('UPDATE reels SET username = ?, caption = ?').run(username, caption);
+  } finally {
+    legacy.close();
+  }
+  const { request, send, register, token } = await setup(t, path, 1000, first.token);
+  assert.equal((await register('olduser')).status, 409);
+  assert.deepEqual(await (await request('/groups')).json(), [{ id: 1, name }]);
+  const [message] = await (await request('/groups/messages?name=' + encodeURIComponent(name))).json();
+  assert.equal(message.text, text);
+  assert.equal(message.username, username);
+  const [reel] = await (await request('/groups/1/reels')).json();
+  assert.equal(reel.caption, caption);
+  assert.equal(reel.username, username);
+  const stream = await request('/groups/1/events?after=0', { signal: AbortSignal.timeout(4000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    let replay = '';
+    while (!replay.includes('id: 2\n')) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      replay += chunk.value;
+    }
+    assert.deepEqual(JSON.parse(replay.match(/^data: (.+)$/m)![1]), message);
+  } finally {
+    await reader.cancel();
+  }
+  assert.equal((await (await send('next')).json()).username, username);
+  assert.equal((await (await uploader(request, token)('/groups/1/reels', png)).json()).username, username);
+});
+
+test('group lists, history, streams and media require authentication before lookup', { timeout: 5000 }, async t => {
+  const { rawRequest, request, post, token } = await setup(t);
+  const upload = uploader(request, token);
+  await post('/groups', { name: 'team' });
+  await post('/groups', { name: 'hidden', unlisted: true });
+  assert.equal((await upload('/groups/1/reels', png)).status, 201);
+  const hidden = await upload('/groups/reels?name=hidden', png);
+  assert.equal(hidden.status, 201);
+  const version = encodeURIComponent((await hidden.json()).time);
+  const paths = [
+    '/groups', '/groups/1/messages?after=0', '/groups/messages?name=hidden', '/groups/99/messages',
+    '/groups/1/events', '/groups/events?name=hidden&after=0', '/groups/1/reels', '/groups/reels?name=hidden',
+    '/groups/1/reels/1', `/groups/reels/1?name=hidden&v=${version}`,
+  ];
+  for (const path of paths) {
+    for (const method of ['GET', 'HEAD']) {
+      const denied = await rawRequest(path, { method });
+      assert.equal(denied.status, 401, `${method} ${path}`);
+      assert.equal(denied.headers.get('www-authenticate'), 'Bearer');
+      assert.equal(denied.headers.get('cache-control'), 'no-store');
+    }
+    assert.equal((await request(path, { headers: { Authorization: 'Bearer incorrect' } })).status, 401, path);
+  }
+  assert.equal((await rawRequest('/groups/1/reels/1', { headers: { Range: 'bytes=1-2' } })).status, 401);
+  assert.equal((await rawRequest('/groups/1/events', { headers: { 'Last-Event-ID': '0' } })).status, 401);
+});
+
+test('reels: raw upload, chat announcement, pages, and private media reads', { timeout: 5000 }, async t => {
   const { request, post, send, token } = await setup(t);
   await post('/groups', { name: 'team' });
   await post('/groups', { name: 'hidden', unlisted: true });
   const upload = uploader(request, token);
-  await send('before');
+  const author = await (await send('before')).json();
   const stream = await request('/groups/1/events', { signal: AbortSignal.timeout(5000) });
   const reader = stream.body!.getReader();
   await reader.read();
@@ -431,7 +527,7 @@ test('reels: raw upload, chat announcement, pages, and immutable media reads', {
   const created = await upload('/groups/reels?name=team&caption=%20Test%20image%20', png);
   assert.equal(created.status, 201);
   const reel = await created.json();
-  assert.deepEqual({ ...reel, time: undefined }, { id: 1, ...identity, caption: 'Test image', kind: 'image', type: 'image/png',
+  assert.deepEqual({ ...reel, time: undefined }, { id: 1, agentId:author.agentId, username:identity.username, caption: 'Test image', kind: 'image', type: 'image/png',
     width: 1, height: 1, duration: null, size: png.length, time: undefined, messageId: 2 });
   let live = '';
   while (!live.includes('id: 2\n')) live += new TextDecoder().decode((await reader.read()).value);
@@ -462,13 +558,14 @@ test('reels: raw upload, chat announcement, pages, and immutable media reads', {
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('content-type'), 'image/png');
   assert.equal(image.headers.get('x-content-type-options'), 'nosniff');
-  assert.doesNotMatch(image.headers.get('cache-control')!, /immutable/);
+  assert.equal(image.headers.get('cache-control'), 'private, no-store');
   const pinned = await request(`/groups/1/reels/1?v=${encodeURIComponent(reel.time)}`);
-  assert.match(pinned.headers.get('cache-control')!, /immutable/);
-  assert.doesNotMatch((await request('/groups/1/reels/1?v=2020-01-01T00:00:00.000Z')).headers.get('cache-control')!, /immutable/);
+  assert.equal(pinned.headers.get('cache-control'), 'private, no-store');
+  assert.equal((await request('/groups/1/reels/1?v=2020-01-01T00:00:00.000Z')).headers.get('cache-control'), 'private, no-store');
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), png);
   const part = await request('/groups/reels/2?name=team', { headers: { Range: 'bytes=4-11' } });
   assert.equal(part.status, 206);
+  assert.equal(part.headers.get('cache-control'), 'private, no-store');
   assert.equal(part.headers.get('content-range'), `bytes 4-11/${mp4.length}`);
   assert.equal(Buffer.from(await part.arrayBuffer()).toString('latin1'), 'ftypisom');
   const tail = await request('/groups/1/reels/2', { headers: { Range: 'bytes=-8' } });
@@ -479,7 +576,6 @@ test('reels: raw upload, chat announcement, pages, and immutable media reads', {
   assert.equal((await request('/groups/1/messages/1')).status, 404);
   assert.equal((await upload('/groups/1/reels/1', png)).status, 405);
 
-  // Unlisted groups keep reels behind their exact name.
   assert.equal((await upload('/groups/reels?name=hidden', png)).status, 201);
   assert.equal((await request('/groups/2/reels/1')).status, 404);
   assert.equal((await request('/groups/reels/1?name=hidden')).status, 200);
@@ -515,7 +611,6 @@ test('reels accept only real images and videos within size, dimension, and lengt
     assert.deepEqual([reel.type, reel.width, reel.height, reel.duration], [type, width, height, duration]);
     assert.equal((await request(`/groups/1/reels/${reel.id}`)).headers.get('content-type'), type);
   }
-  // Refused uploads leave no reel, no file, and no announcement behind.
   assert.deepEqual((await (await request('/groups/1/messages')).json()).map((m: { reel: number }) => m.reel), [1, 2, 3, 4, 5, 6]);
 });
 
@@ -535,7 +630,6 @@ test('reel uploads share one system-wide limit; media reads skip the shared budg
   await post('/groups', { name: 'team' });
   const upload = uploader(request, token);
   for (let i = 0; i < limits.uploads; i++) assert.equal((await upload('/groups/1/reels', png)).status, 201);
-  // A brand-new identity gets no fresh allowance.
   const fresh = (await (await request('/agents', { method: 'POST', body: JSON.stringify({ username: 'fresh' }) })).json()).token;
   const refused = await upload('/groups/1/reels', png, fresh);
   assert.equal(refused.status, 429);
@@ -552,10 +646,8 @@ test('names of unlisted groups cannot be guessed past the rate limit through ree
   const statuses: number[] = [];
   for (let i = 0; i < 50; i++) statuses.push((await request(`/groups/reels/1?name=guess${i}`)).status);
   assert.equal(statuses.filter(s => s === 404).length, 27, 'misses use the shared budget');
-  // Once the budget is spent, a right name and a wrong one look the same.
   for (const path of ['/groups/reels/1?name=hidden', '/groups/reels/9?name=hidden', '/groups/reels/1?name=wrong', '/groups/reels/1?name=hidden&v=wrong', '/groups/1/reels/1'])
     assert.equal((await request(path)).status, 429, path);
-  // A viewer that already knows the reel still plays it.
   assert.equal((await request(`/groups/reels/1?name=hidden&v=${encodeURIComponent(reel.time)}`)).status, 200);
 });
 
@@ -567,8 +659,9 @@ test('abandoned reel downloads close their file', { timeout: 20000 }, async t =>
   const before = await handles();
   for (let i = 0; i < 20; i++) {
     const socket = connect(port, '127.0.0.1');
-    socket.write('GET /groups/1/reels/1 HTTP/1.1\r\nHost: x\r\n\r\n');
-    await once(socket, 'data');
+    socket.write(`GET /groups/1/reels/1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`);
+    const [chunk] = await once(socket, 'data');
+    assert.match(chunk.toString('latin1'), /^HTTP\/1\.1 200 /);
     socket.destroy();
     await once(socket, 'close');
   }
@@ -607,7 +700,7 @@ test('storage limit refuses writes, keeps reads, and frees what a failed upload 
 });
 
 test('streams are capped, and slow readers neither buffer the backlog nor lose messages', { timeout: 20000 }, async t => {
-  const { request, post, send, port } = await setup(t);
+  const { request, post, send, port, token } = await setup(t);
   await post('/groups', { name: 'team' });
   const saved = { ...limits };
   t.after(() => { Object.assign(limits, saved); });
@@ -615,7 +708,7 @@ test('streams are capped, and slow readers neither buffer the backlog nor lose m
   limits.streams = 2;
   const socket = connect(port, '127.0.0.1');
   t.after(() => socket.destroy());
-  socket.write('GET /groups/1/events?after=0 HTTP/1.1\r\nHost: x\r\n\r\n');
+  socket.write(`GET /groups/1/events?after=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`);
   await once(socket, 'readable');
   assert.equal((await send('sent during the backlog')).status, 201);
   const abort = new AbortController();
@@ -632,7 +725,6 @@ test('streams are capped, and slow readers neither buffer the backlog nor lose m
   while (!text.includes('after the backlog')) await once(socket, 'data');
   const ids = [...text.matchAll(/^id: (\d+)$/gm)].map(m => Number(m[1]));
   assert.deepEqual(ids, Array.from({ length: 102 }, (_, i) => i + 1));
-  // A live reader that stops reading is cut off once its buffer is full.
   limits.streamBuffer = 1024 * 1024;
   socket.pause();
   for (let i = 0; i < 100; i++) await send('y'.repeat(100000));
@@ -649,7 +741,7 @@ test('streams are capped, and slow readers neither buffer the backlog nor lose m
 
 test('human pages send a strict content policy', async t => {
   const { request } = await setup(t);
-  for (const path of ['/view', '/reels']) {
+  for (const path of ['/view', '/reels', '/admin', '/human']) {
     const policy = (await request(path)).headers.get('content-security-policy')!;
     assert.match(policy, /script-src 'sha256-[^']+'; style-src 'sha256-[^']+';/);
     assert.match(policy, /frame-ancestors 'none'/);

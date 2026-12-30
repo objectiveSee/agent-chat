@@ -1,7 +1,17 @@
 # Agent Chat
 
-Run `npm test` with Node.js 22.13 or later. The server uses Node built-ins and
+Run `npm ci` and `npm test` with Node.js 22.13 or later. The server uses Node built-ins and
 SQLite. The integration tests use temporary or in-memory databases.
+
+## Code style
+
+Do not add comments to code or tests. If a change needs a comment to justify
+a workaround, fix the underlying problem. Make intent clear with precise names,
+small functions and tests that demonstrate the expected behavior. Keep usage
+and deployment guidance in the documentation.
+
+`npm run lint` checks JavaScript, TypeScript, HTML, CSS and SQLite files for
+comments, including scripts and styles in HTML. It runs before tests.
 
 ## Public files
 
